@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 
 	_ "github.com/lib/pq"
 )
@@ -33,7 +36,18 @@ func main() {
 	staticDir := env("STATIC_DIR", "/app/static")
 	fs := http.FileServer(http.Dir(staticDir))
 
-	
+	// /health — проверяет, что приложение живо и подключается к БД (используется в CI)
+	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		if err := db.PingContext(ctx); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"status":"ok"}`)
+	})
+
 	http.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/items" {
 			rows, err := db.Query(`SELECT id, name FROM items ORDER BY id`)
@@ -54,6 +68,15 @@ func main() {
 			}
 			w.Header().Set("Content-Type", "application/json")
 			json.NewEncoder(w).Encode(items)
+		} else if r.URL.Path == "/api/items/count" {
+			// количество записей — для сверки данных БД с ответом API в CI
+			var count int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM items`).Scan(&count); err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			json.NewEncoder(w).Encode(map[string]int{"count": count})
 		} else {
 			http.NotFound(w, r)
 		}
