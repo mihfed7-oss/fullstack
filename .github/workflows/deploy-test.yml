@@ -1,0 +1,245 @@
+name: Full Stack Application Deployment Test
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+# Триггер pull_request намеренно не используется: репозиторий публичный,
+# а self-hosted runner выполняет задания на локальной машине
+
+# минимальные права для GITHUB_TOKEN (нужен только checkout)
+permissions:
+  contents: read
+
+env:
+  COMPOSE_PROJECT_NAME: myapp
+
+jobs:
+  deploy-and-test:
+    # Критерий 1: задание выполняется на self-hosted runner
+    runs-on: self-hosted
+    timeout-minutes: 30
+    env:
+      # порт, на котором compose публикует приложение (см. ports в docker-compose.yml)
+      APP_PORT: "8080"
+    # На Windows-раннере шаги по умолчанию выполняются в PowerShell,
+    # а все скрипты ниже написаны для bash (Git Bash)
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      # ---------- Критерий 3: секреты -> .env ----------
+      - name: Create .env file from secrets
+        env:
+          # секреты передаются через env, а не подставляются прямо в текст скрипта:
+          # так значение секрета не может исполниться как команда
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_PORT: ${{ secrets.DB_PORT }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          echo "Creating .env file from GitHub Secrets..."
+          # без секрета compose молча подставит значения по умолчанию — не даём этому случиться
+          for name in DB_HOST DB_PORT DB_NAME DB_USER DB_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Secret $name is not set (Settings -> Secrets and variables -> Actions)"
+              exit 1
+            fi
+          done
+
+          # DB_HOST и DB_PORT описывают подключение к БД снаружи;
+          # внутри сети compose приложение всегда ходит к сервису db
+          cat > .env << EOF
+          # Database configuration
+          DB_HOST=${DB_HOST}
+          DB_PORT=${DB_PORT}
+          DB_NAME=${DB_NAME}
+          DB_USER=${DB_USER}
+          DB_PASSWORD=${DB_PASSWORD}
+          # Docker configuration
+          COMPOSE_PROJECT_NAME=${COMPOSE_PROJECT_NAME}
+          EOF
+
+          echo "Contents (masked):"
+          # .env содержит секреты и в артефакты не попадает: репозиторий публичный,
+          # и его артефакты сможет скачать кто угодно. В отчёт идёт копия
+          # с замаскированными значениями
+          sed 's/=.*/=***/' .env | tee env-masked.txt
+
+      - name: Environment info
+        run: |
+          echo "Workflow: ${{ github.workflow }}"
+          echo "Runner:   ${{ runner.name }} (${{ runner.os }})"
+          echo "Shell:    $(uname -s), bash $BASH_VERSION"
+          docker --version
+          docker-compose version
+
+      # ---------- Критерий 2: запуск Docker Compose ----------
+      - name: Deploy with Docker Compose
+        run: |
+          echo "Starting application stack..."
+          # рабочая папка self-hosted runner живёт между прогонами:
+          # убираем то, что могло остаться от предыдущего запуска
+          docker-compose down -v --remove-orphans || true
+          # --build: иначе compose возьмёт старый образ, если он уже есть на машине
+          docker-compose up -d --build
+          echo "Waiting for services to start..."
+
+      - name: Verify containers are running
+        run: |
+          echo "Checking container status..."
+          docker-compose ps
+          # старые версии compose печатают в STATUS "Up ...", новые — "running",
+          # поэтому состояние проверяем фильтром compose, а не grep по выводу
+          expected="$(docker-compose config --services | sort | tr '\n' ' ')"
+          running="$(docker-compose ps --services --filter status=running | sort | tr '\n' ' ')"
+          echo "Services: ${expected}"
+          echo "Running services: ${running}"
+          if [ -n "$running" ] && [ "$running" = "$expected" ]; then
+            echo "All containers are running"
+            echo "CONTAINERS=running" >> "$GITHUB_ENV"
+          else
+            echo "Some containers failed to start"
+            docker-compose logs
+            exit 1
+          fi
+
+      # ---------- Критерий 4: тестирование приложения ----------
+      - name: Test 1 - application and database connectivity
+        run: |
+          echo "1. Testing application and database connectivity..."
+          # /health отвечает 200 только если приложение живо и видит БД;
+          # ждём готовности опросом, а не фиксированным sleep
+          healthy=""
+          for i in $(seq 1 30); do
+            if curl -sf "http://localhost:${APP_PORT}/health"; then
+              healthy=1
+              break
+            fi
+            sleep 2
+          done
+          echo
+          if [ -n "$healthy" ]; then
+            echo "Web application is healthy"
+          else
+            echo "Web application health check failed"
+            docker-compose logs
+            exit 1
+          fi
+
+          # данные из БД отдаются через API приложения
+          if curl -sf "http://localhost:${APP_PORT}/api/items"; then
+            echo "Application database connection working"
+            echo
+          else
+            echo "Application database connection failed"
+            exit 1
+          fi
+          echo "CONNECTIVITY=passed" >> "$GITHUB_ENV"
+
+      - name: Test 2 - data consistency (DB vs web API)
+        env:
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_NAME: ${{ secrets.DB_NAME }}
+        run: |
+          echo "2. Testing data consistency..."
+          # количество строк напрямую из БД
+          DB_COUNT="$(docker-compose exec -T db psql -U "$DB_USER" -d "$DB_NAME" -t -A -c "SELECT COUNT(*) FROM items;" | tr -d '[:space:]')"
+          # то же самое через веб-API, из которого строится страница
+          WEB_COUNT="$(curl -sf "http://localhost:${APP_PORT}/api/items/count" | grep -o '[0-9]\+')"
+          echo "Database count: $DB_COUNT"
+          echo "Web API count: $WEB_COUNT"
+          if [ -n "$DB_COUNT" ] && [ "$DB_COUNT" = "$WEB_COUNT" ]; then
+            echo "Data consistency test passed"
+          else
+            echo "Data consistency test failed"
+            exit 1
+          fi
+
+          # сама веб-страница отдаётся и берёт данные из этого API
+          curl -sf "http://localhost:${APP_PORT}/" | grep -q 'id="items"'
+          curl -sf "http://localhost:${APP_PORT}/app.js" | grep -q '/api/items'
+          echo "Web page is served and uses /api/items"
+
+          # значения понадобятся в отчёте на следующих шагах
+          echo "DB_COUNT=$DB_COUNT" >> "$GITHUB_ENV"
+          echo "WEB_COUNT=$WEB_COUNT" >> "$GITHUB_ENV"
+          echo "CONSISTENCY=passed" >> "$GITHUB_ENV"
+
+      - name: Create test report
+        run: |
+          echo "Creating test report..."
+          cat > test-report.md << EOF
+          # Deployment Test Report
+
+          - Date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")
+          - Repository: ${{ github.repository }}
+          - Runner: ${{ runner.name }} (${{ runner.os }})
+          - Application: Healthy
+          - Database: Connected
+          - Data Consistency: Passed
+          - Containers: Running
+
+          ## Test Results
+
+          - Database records: $DB_COUNT
+          - Web API records: $WEB_COUNT
+          EOF
+          cat test-report.md
+
+      - name: Save Docker logs
+        if: always()
+        run: |
+          echo "Saving Docker logs..."
+          docker-compose ps > docker-compose-ps.txt || true
+          docker-compose logs --no-color > deployment-logs.txt || true
+          docker images > docker-images.txt
+          docker ps -a > docker-ps.txt
+
+      - name: Save artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: deployment-artifacts
+          path: |
+            env-masked.txt
+            test-report.md
+            docker-compose-ps.txt
+            docker-images.txt
+            docker-ps.txt
+          retention-days: 30
+
+      - name: Upload Docker logs as artifact
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: docker-logs
+          path: deployment-logs.txt
+          retention-days: 30
+
+      - name: Teardown
+        # стек использует фиксированные имена контейнеров и порт 8080 —
+        # освобождаем их, чтобы не мешать локальному запуску проекта
+        if: always()
+        run: docker-compose down -v --remove-orphans
+
+      - name: Final summary
+        if: always()
+        run: |
+          {
+            echo "## Deployment Summary"
+            echo ""
+            echo "| Item | Status |"
+            echo "|---|---|"
+            echo "| Self-hosted runner | \`${{ runner.name }}\` (${{ runner.os }}) |"
+            echo "| Docker Compose containers | ${CONTAINERS:-failed} |"
+            echo "| Application and database (/health) | ${CONNECTIVITY:-failed} |"
+            echo "| Data consistency (DB vs web API) | ${CONSISTENCY:-failed} |"
+            echo ""
+            echo "Database records: ${DB_COUNT:-n/a}, web API records: ${WEB_COUNT:-n/a}"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
