@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 
 	_ "github.com/lib/pq"
 )
@@ -60,7 +61,10 @@ func main() {
 
 	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" {
-			r.URL.Path = "/index.html"
+			// отдаём index.html напрямую: переписывание пути на /index.html
+			// приводит к бесконечному редиректу (FileServer редиректит /index.html -> ./)
+			http.ServeFile(w, r, filepath.Join(staticDir, "index.html"))
+			return
 		}
 		fs.ServeHTTP(w, r)
 	})
